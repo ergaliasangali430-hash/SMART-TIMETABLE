@@ -1,0 +1,556 @@
+"""SMART TIMETABLE: dependency-free local Python application."""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+ROOT = Path(__file__).resolve().parent
+FIELDS = {'teachers': ('full_name', 'email'), 'groups': ('name', 'course'), 'subjects': ('name',), 'classrooms': ('name', 'capacity'), 'availability': ('teacher_id', 'day', 'start_time', 'end_time'), 'lessons': ('teacher_id', 'group_id', 'subject_id', 'classroom_id', 'day', 'start_time', 'end_time')}
+LABELS = {'teachers': 'Мұғалім', 'groups': 'Топ', 'subjects': 'Пән', 'classrooms': 'Аудитория', 'lessons': 'Сабақ', 'availability': 'Қолжетімді уақыт'}
+SLOTS = [('08:30', '09:15'), ('09:25', '10:10'), ('10:20', '11:05'), ('11:20', '12:05'), ('12:15', '13:00'), ('14:00', '14:45'), ('14:55', '15:40')]
+
+def today():
+    return datetime.now(timezone(timedelta(hours=5))).date()
+
+def parse_date(value):
+    try:
+        if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+            raise ValueError()
+        return date.fromisoformat(value)
+    except ValueError:
+        raise Problem('Күнді ЖЖЖЖ-АА-КК пішімінде көрсетіңіз.')
+
+def week_lessons(db, value=None):
+    start = parse_date(value) if value else today()
+    start -= timedelta(days=start.weekday())
+    exceptions = {(a['lesson_id'], a['lesson_date']): a for a in rows(db, "SELECT * FROM absences WHERE lesson_date BETWEEN ? AND ? AND status!='cancelled'", (start.isoformat(), (start+timedelta(days=4)).isoformat()))}
+    result = rows(db, 'SELECT * FROM lessons ORDER BY day,start_time')
+    for lesson in result:
+        lesson['lesson_date'] = (start+timedelta(days=lesson['day'])).isoformat()
+        absence = exceptions.get((lesson['id'], lesson['lesson_date']))
+        if absence:
+            lesson['absence_id'] = absence['id']
+            lesson['absence_status'] = absence['status']
+            lesson['original_teacher_id'] = absence['original_teacher_id']
+            if absence['status'] == 'resolved':
+                lesson['teacher_id'] = absence['replacement_teacher_id']
+                lesson['subject_id'] = absence['replacement_subject_id']
+    return result
+
+def dated_conflict(db, lesson, lesson_date, exclude=None):
+    if not db.execute('SELECT id FROM availability WHERE teacher_id=? AND day=? AND start_time<=? AND end_time>=?', (lesson['teacher_id'], lesson['day'], lesson['start_time'], lesson['end_time'])).fetchone():
+        return 'Мұғалім бұл уақытта қолжетімді емес.'
+    for absence in rows(db, "SELECT * FROM absences WHERE lesson_date=? AND original_teacher_id=? AND status!='cancelled'", (lesson_date, lesson['teacher_id'])):
+        original = json.loads(absence['snapshot'])
+        if original['start_time'] < lesson['end_time'] and original['end_time'] > lesson['start_time']:
+            return 'Мұғалім осы күні бұл уақытқа келе алмайтынын хабарлаған.'
+    for other in week_lessons(db, lesson_date):
+        if other['id']==exclude or other['lesson_date']!=lesson_date or other['start_time']>=lesson['end_time'] or other['end_time']<=lesson['start_time']:
+            continue
+        for field, label in [('teacher_id','Мұғалім'),('group_id','Топ'),('classroom_id','Аудитория')]:
+            if lesson[field]==other[field]:
+                return f'{label} бұл уақытта бос емес.'
+    return None
+
+def absence_record(db, absence_id):
+    record = db.execute('SELECT * FROM absences WHERE id=?', (absence_id,)).fetchone()
+    if not record:
+        raise Problem('Өтініш табылмады.', 404)
+    return dict(record)
+
+def notify_absence(db, absence, message, admins_only=False):
+    recipients = rows(db, 'SELECT id FROM users WHERE role=\'admin\'' if admins_only else "SELECT id FROM users WHERE role='admin' OR teacher_id IN (?,?) OR group_id=?", () if admins_only else (absence['original_teacher_id'], absence.get('replacement_teacher_id'), absence['group_id']))
+    for recipient in recipients:
+        db.execute('INSERT INTO notifications(user_id,absence_id,message) VALUES (?,?,?)', (recipient['id'], absence['id'], message))
+
+def absence_summary(db, absence):
+    lesson = json.loads(absence['snapshot'])
+    teacher = db.execute('SELECT full_name FROM teachers WHERE id=?', (absence['original_teacher_id'],)).fetchone()[0]
+    group = db.execute('SELECT name FROM groups WHERE id=?', (absence['group_id'],)).fetchone()[0]
+    return f'{absence["lesson_date"]} · {lesson["start_time"]}–{lesson["end_time"]} · {group} · {teacher}'
+
+def report_absence(db, body, user):
+    lesson_id = integer(body.get('lesson_id'), 'Сабақ')
+    record = db.execute('SELECT * FROM lessons WHERE id=?', (lesson_id,)).fetchone()
+    if not record:
+        raise Problem('Сабақ табылмады.', 404)
+    lesson = dict(record)
+    if user['role']!='admin' and not (user['role']=='teacher' and user['teacher_id']==lesson['teacher_id']):
+        raise Problem('Тек өз сабағыңызға өтініш бере аласыз.', 403)
+    on_date = parse_date(body.get('lesson_date'))
+    if on_date < today() or on_date > today()+timedelta(days=366) or on_date.weekday()!=lesson['day']:
+        raise Problem('Бүгіннен бастап бір жыл ішіндегі, сабақтың апта күніне сәйкес күнді таңдаңыз.')
+    reason = body.get('reason', '')
+    if not isinstance(reason, str) or len(reason.strip()) > 500:
+        raise Problem('Ескерту 500 таңбадан аспауы керек.')
+    if db.execute("SELECT id FROM absences WHERE lesson_id=? AND lesson_date=? AND status!='cancelled'", (lesson_id, on_date.isoformat())).fetchone():
+        raise Problem('Бұл сабаққа өтініш бұрын жіберілген.', 409)
+    cursor = db.execute('INSERT INTO absences(lesson_id,lesson_date,original_teacher_id,group_id,snapshot,reason,created_by) VALUES (?,?,?,?,?,?,?)', (lesson_id,on_date.isoformat(),lesson['teacher_id'],lesson['group_id'],json.dumps(lesson),reason.strip(),user['id']))
+    absence = absence_record(db, cursor.lastrowid)
+    notify_absence(db, absence, absence_summary(db,absence)+' — мұғалім келе алмайды. Ауыстыру қажет.', admins_only=True)
+    return absence
+
+def replacement_options(db, absence):
+    if absence['status']!='pending':
+        raise Problem('Бұл өтініш өңделген.', 409)
+    lesson = json.loads(absence['snapshot'])
+    # Subjects are drawn from actual teaching assignments, not invented qualifications.
+    pairs = rows(db, '''SELECT DISTINCT l.teacher_id,l.subject_id,t.full_name,s.name AS subject_name
+        FROM lessons l JOIN teachers t ON t.id=l.teacher_id JOIN subjects s ON s.id=l.subject_id
+        WHERE l.teacher_id!=? AND l.subject_id IN (SELECT subject_id FROM lessons WHERE group_id=?)
+        ORDER BY t.full_name,s.name''', (absence['original_teacher_id'],absence['group_id']))
+    return [p for p in pairs if not dated_conflict(db,{**lesson,'teacher_id':p['teacher_id'],'subject_id':p['subject_id']},absence['lesson_date'],lesson['id'])]
+
+def resolve_absence(db, absence_id, body):
+    absence = absence_record(db,absence_id)
+    if parse_date(absence['lesson_date']) < today():
+        raise Problem('Өткен күннің сабағын ауыстыруға болмайды.')
+    teacher_id = integer(body.get('teacher_id'),'Мұғалім')
+    subject_id = integer(body.get('subject_id'),'Пән')
+    options = replacement_options(db,absence)
+    if not any(p['teacher_id']==teacher_id and p['subject_id']==subject_id for p in options):
+        raise Problem('Мұғалім/пән енді қолжетімді емес. Тізімді жаңартыңыз.',409)
+    db.execute("UPDATE absences SET status='resolved',replacement_teacher_id=?,replacement_subject_id=? WHERE id=?", (teacher_id,subject_id,absence_id))
+    absence = absence_record(db,absence_id)
+    chosen = next(p for p in options if p['teacher_id']==teacher_id and p['subject_id']==subject_id)
+    message = absence_summary(db,absence)+f' — сабақ ауыстырылды: {chosen["subject_name"]}, {chosen["full_name"]}. Тек осы күнге.'
+    notify_absence(db,absence,message)
+    db.execute('INSERT INTO activity(message) VALUES (?)',(message,))
+    return absence
+
+class Problem(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+def password_hash(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 260000).hex()
+    return salt + '$' + digest
+
+def check_password(password, stored):
+    return hmac.compare_digest(password_hash(password, stored.split('$')[0]), stored)
+
+class Connection(sqlite3.Connection):
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+def connect(path):
+    db = sqlite3.connect(path, timeout=15, factory=Connection)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys = ON')
+    return db
+
+def initialize(path, seed=True, demo=False):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with connect(path) as db:
+        db.executescript((ROOT / 'schema.sql').read_text(encoding='utf-8'))
+        if not seed or db.execute('SELECT COUNT(*) FROM users').fetchone()[0]:
+            return
+        names = ['Айгүл Сәрсенова', 'Ерлан Мұратов', 'Дана Әбілова', 'Асқар Омаров', 'Мадина Қасымова', 'Нұрлан Әлиев', 'Салтанат Ермекова', 'Дәурен Жұмабаев', 'Әлия Төлегенова', 'Бауыржан Сейітов', 'Жанар Ахметова', 'Руслан Беков']
+        for i, name in enumerate(names, 1):
+            db.execute('INSERT INTO teachers VALUES (?,?,?)', (i, name, f'teacher{i}@demo.kz'))
+            for day in range(5):
+                db.execute('INSERT INTO availability(teacher_id,day,start_time,end_time) VALUES (?,?,?,?)', (i, day, '08:00', '17:00'))
+        for i, name in enumerate(['IT-101', 'IT-102', 'IT-201', 'IT-202', 'ДЗ-101', 'ЭК-201'], 1):
+            db.execute('INSERT INTO groups VALUES (?,?,?)', (i, name, 2 if '2' in name[:4] else 1))
+        for i, name in enumerate(['Математика', 'Информатика', 'Қазақ тілі', 'Ағылшын тілі', 'Физика', 'Қазақстан тарихы', 'Дене шынықтыру', 'Web бағдарламалау'], 1):
+            db.execute('INSERT INTO subjects VALUES (?,?)', (i, name))
+        pwd = password_hash(os.environ.get('DEMO_PASSWORD', 'Demo2026!'))
+        db.execute('INSERT INTO users(email,password_hash,role) VALUES (?,?,?)', ('admin@demo.kz', pwd, 'admin'))
+        db.execute('INSERT INTO users(email,password_hash,role,teacher_id) VALUES (?,?,?,?)', ('teacher@demo.kz', pwd, 'teacher', 1))
+        db.execute('INSERT INTO users(email,password_hash,role,group_id) VALUES (?,?,?,?)', ('student@demo.kz', pwd, 'student', 1))
+        if not demo:
+            db.execute('INSERT INTO activity(message) VALUES (?)', ('Жұмыс кеңістігі дайын. Аудиториялар мен сабақтарды қосыңыз.',))
+            return
+        for i in range(1, 9):
+            db.execute('INSERT INTO classrooms VALUES (?,?,?)', (i, f'{100+i} аудитория', 24 + i * 2))
+        for day in range(5):
+            for slot in range(4):
+                for group in range(1, 7):
+                    teacher = ((group + slot + day - 1) % 12) + 1
+                    db.execute('INSERT INTO lessons(teacher_id,group_id,subject_id,classroom_id,day,start_time,end_time) VALUES (?,?,?,?,?,?,?)', (teacher, group, ((group + slot - 1) % 8) + 1, group, day, *SLOTS[slot]))
+        db.execute('INSERT INTO activity(message) VALUES (?)', ('Демонстрациялық оқу аптасы дайындалды',))
+
+def rows(db, sql, args=()):
+    return [dict(r) for r in db.execute(sql, args)]
+
+def integer(value, label, low=1, high=1000000):
+    if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).isdigit():
+        raise Problem(f'{label}: бүтін сан енгізіңіз.')
+    value = int(value)
+    if not low <= value <= high:
+        raise Problem(f'{label}: мәні {low}–{high} аралығында болуы керек.')
+    return value
+
+def validate(table, body):
+    if not isinstance(body, dict):
+        raise Problem('JSON нысаны қажет.')
+    data = {}
+    for key in FIELDS[table]:
+        value = body.get(key)
+        if key in ('course', 'capacity', 'day') or key.endswith('_id'):
+            data[key] = integer(value, key, 0 if key == 'day' else 1, 4 if key == 'day' else 12 if key == 'course' else 1000000)
+        else:
+            if not isinstance(value, str) or not value.strip() or len(value.strip()) > 160:
+                raise Problem(f'{key}: міндетті өрісті толтырыңыз (ең көбі 160 таңба).')
+            data[key] = value.strip()
+    if 'email' in data:
+        data['email'] = data['email'].lower()
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', data['email']):
+            raise Problem('Электрондық пошта пішімі қате.')
+    if 'start_time' in data:
+        if any(not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', data[k]) for k in ('start_time', 'end_time')):
+            raise Problem('Уақытты СС:ММ пішімінде енгізіңіз.')
+        if data['start_time'] >= data['end_time']:
+            raise Problem('Аяқталу уақыты басталуынан кейін болуы керек.')
+    return data
+
+def verify_refs(db, lesson):
+    for field, table in [('teacher_id', 'teachers'), ('group_id', 'groups'), ('subject_id', 'subjects'), ('classroom_id', 'classrooms')]:
+        if not db.execute(f'SELECT id FROM {table} WHERE id=?', (lesson[field],)).fetchone():
+            raise Problem(f'{LABELS[table]} табылмады.')
+
+def conflict(db, lesson, exclude=None, extra=()):
+    verify_refs(db, lesson)
+    available = db.execute('SELECT id FROM availability WHERE teacher_id=? AND day=? AND start_time<=? AND end_time>=?', (lesson['teacher_id'], lesson['day'], lesson['start_time'], lesson['end_time'])).fetchone()
+    if not available:
+        return 'Мұғалім бұл уақытта қолжетімді емес. Қолжетімді уақытын белгілеңіз.'
+    existing = rows(db, 'SELECT * FROM lessons WHERE day=? AND start_time<? AND end_time>?', (lesson['day'], lesson['end_time'], lesson['start_time'])) + list(extra)
+    for other in existing:
+        if exclude is not None and other.get('id') == exclude:
+            continue
+        if other['day'] != lesson['day'] or other['start_time'] >= lesson['end_time'] or other['end_time'] <= lesson['start_time']:
+            continue
+        for field, label in [('teacher_id', 'Мұғалімнің'), ('group_id', 'Топтың'), ('classroom_id', 'Аудиторияның')]:
+            if other[field] == lesson[field]:
+                return f'{label} осы уақытта басқа сабағы бар ({other["start_time"]}–{other["end_time"]}).'
+    return None
+
+def save_record(db, table, body, record_id=None):
+    data = validate(table, body)
+    if record_id is not None and not db.execute(f'SELECT id FROM {table} WHERE id=?', (record_id,)).fetchone():
+        raise Problem('Жазба табылмады.', 404)
+    if table == 'lessons':
+        if record_id is not None and db.execute("SELECT id FROM absences WHERE lesson_id=? AND lesson_date>=? AND status!='cancelled'", (record_id,today().isoformat())).fetchone():
+            raise Problem('Алдымен осы сабаққа берілген алдағы күндердің ауыстыру өтініштерін қайтарыңыз.',409)
+        message = conflict(db, data, record_id)
+        if message:
+            raise Problem(message, 409)
+        for item in rows(db, "SELECT DISTINCT lesson_date FROM absences WHERE lesson_date>=? AND status!='cancelled'", (today().isoformat(),)):
+            if parse_date(item['lesson_date']).weekday()==data['day']:
+                message = dated_conflict(db,data,item['lesson_date'],record_id)
+                if message:
+                    raise Problem(item['lesson_date']+': '+message,409)
+    if table == 'availability' and record_id is not None:
+        db.execute('DELETE FROM availability WHERE id=?', (record_id,))
+    fields = ','.join(data)
+    if record_id is None or table == 'availability':
+        if record_id is not None:
+            data['id'] = record_id
+            fields = ','.join(data)
+        cursor = db.execute(f'INSERT INTO {table}({fields}) VALUES ({",".join("?" for _ in data)})', tuple(data.values()))
+        record_id = cursor.lastrowid
+    else:
+        db.execute(f'UPDATE {table} SET {",".join(k+"=?" for k in data)} WHERE id=?', (*data.values(), record_id))
+    if table == 'availability':
+        verify_availability(db)
+    db.execute('INSERT INTO activity(message) VALUES (?)', (f'{LABELS[table]} сақталды',))
+    return dict(db.execute(f'SELECT * FROM {table} WHERE id=?', (record_id,)).fetchone())
+
+def verify_availability(db):
+    for lesson in rows(db, 'SELECT * FROM lessons'):
+        if not db.execute('SELECT id FROM availability WHERE teacher_id=? AND day=? AND start_time<=? AND end_time>=?', (lesson['teacher_id'], lesson['day'], lesson['start_time'], lesson['end_time'])).fetchone():
+            raise Problem('Бұл өзгеріс бар сабақтың қолжетімді уақытын алып тастайды. Алдымен сабақты ауыстырыңыз.', 409)
+    for absence in rows(db, "SELECT * FROM absences WHERE status='resolved' AND lesson_date>=?", (today().isoformat(),)):
+        lesson = json.loads(absence['snapshot'])
+        if not db.execute('SELECT id FROM availability WHERE teacher_id=? AND day=? AND start_time<=? AND end_time>=?', (absence['replacement_teacher_id'],lesson['day'],lesson['start_time'],lesson['end_time'])).fetchone():
+            raise Problem('Бұл уақытқа бір күндік ауыстыру бекітілген. Алдымен ауыстыруды қайтарыңыз.',409)
+
+def generate(db, body):
+    requests = body.get('requests') if isinstance(body, dict) else None
+    if not isinstance(requests, list) or not 1 <= len(requests) <= 100:
+        raise Problem('1–100 оқу жүктемесі қажет.')
+    pending = []
+    for request in requests:
+        if not isinstance(request, dict):
+            raise Problem('Оқу жүктемесі қате.')
+        base = {k: integer(request.get(k), k) for k in ('teacher_id', 'group_id', 'subject_id')}
+        room_id = integer(request['classroom_id'], 'classroom_id') if request.get('classroom_id') else None
+        count = integer(request.get('count'), 'Сабақ саны', 1, 35)
+        rooms = [room_id] if room_id else [r['id'] for r in rows(db, 'SELECT id FROM classrooms')]
+        if not rooms:
+            raise Problem('Кемінде бір аудитория қосыңыз.')
+        verify_refs(db, {**base, 'classroom_id': rooms[0]})
+        availability_count = db.execute('SELECT COUNT(*) FROM availability WHERE teacher_id=?', (base['teacher_id'],)).fetchone()[0]
+        pending.extend([(availability_count, base, rooms)] * count)
+    if len(pending) > 350:
+        raise Problem('Бір генерацияда ең көбі 350 сабақ жоспарланады.')
+    pending.sort(key=lambda x: x[0])
+    proposed, unplaced = [], []
+    for _, base, rooms in pending:
+        found = None
+        reason = 'Бос уақыт табылмады.'
+        # Spread the group load across weekdays, then use early slots first.
+        days = sorted(range(5), key=lambda d: db.execute('SELECT COUNT(*) FROM lessons WHERE group_id=? AND day=?', (base['group_id'], d)).fetchone()[0] + sum(p['day'] == d and p['group_id'] == base['group_id'] for p in proposed))
+        for day in days:
+            for start, end in SLOTS:
+                for room in rooms:
+                    candidate = {**base, 'classroom_id': room, 'day': day, 'start_time': start, 'end_time': end}
+                    reason = conflict(db, candidate, extra=proposed)
+                    if not reason:
+                        found = candidate
+                        break
+                if found:
+                    break
+            if found:
+                break
+        if found:
+            proposed.append(found)
+        else:
+            unplaced.append({**base, 'reason': reason or 'Бос уақыт табылмады.'})
+    return {'lessons': proposed, 'unplaced': unplaced}
+
+class AppServer(ThreadingHTTPServer):
+    def __init__(self, address, db_path):
+        self.db_path = str(db_path)
+        self.login_attempts = {}
+        self.attempt_lock = threading.Lock()
+        super().__init__(address, Handler)
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, value, status=200, headers=None, mime='application/json; charset=utf-8'):
+        payload = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(len(payload)))
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'same-origin')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Security-Policy', "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def body(self):
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+            if not 0 < length <= 200000:
+                raise Problem('Сұраныс өлшемі қате.', 413)
+            value = json.loads(self.rfile.read(length))
+            if not isinstance(value, dict):
+                raise ValueError()
+            return value
+        except (ValueError, UnicodeDecodeError):
+            raise Problem('JSON деректері қате.')
+
+    def user(self, db):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get('Cookie', ''))
+            token = cookie['session'].value if 'session' in cookie else ''
+        except Exception:
+            token = ''
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        user = db.execute('SELECT users.*,sessions.csrf FROM sessions JOIN users ON users.id=sessions.user_id WHERE token_hash=? AND expires>?', (token_hash, time.time())).fetchone()
+        if not user:
+            raise Problem('Алдымен жүйеге кіріңіз.', 401)
+        if self.command != 'GET' and not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), user['csrf']):
+            raise Problem('Сессияны жаңартып, қайта көріңіз.', 403)
+        self.token_hash = token_hash
+        return dict(user)
+
+    def handle_request(self):
+        try:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if self.command == 'GET' and not path.startswith('/api/'):
+                files = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/styles.css': ('styles.css', 'text/css')}
+                if path not in files:
+                    raise Problem('Бет табылмады.', 404)
+                filename, mime = files[path]
+                return self.reply((ROOT / 'static' / filename).read_bytes(), mime=mime+'; charset=utf-8')
+            with connect(self.server.db_path) as db:
+                if self.command != 'GET':
+                    db.execute('BEGIN IMMEDIATE')
+                if path == '/api/auth/login' and self.command == 'POST':
+                    body = self.body()
+                    email, password = body.get('email'), body.get('password')
+                    if not isinstance(email, str) or not isinstance(password, str) or len(password) > 256:
+                        raise Problem('Пошта мен құпиясөзді енгізіңіз.')
+                    ip = self.client_address[0]
+                    now = time.time()
+                    with self.server.attempt_lock:
+                        attempts = [t for t in self.server.login_attempts.get(ip, []) if t > now - 60]
+                        self.server.login_attempts[ip] = attempts
+                        if len(attempts) >= 10:
+                            raise Problem('Кіру әрекеті тым көп. Бір минут күтіңіз.', 429)
+                        attempts.append(now)
+                    user = db.execute('SELECT * FROM users WHERE email=?', (email.strip().lower(),)).fetchone()
+                    if not user or not check_password(password, user['password_hash']):
+                        raise Problem('Электрондық пошта немесе құпиясөз қате.', 401)
+                    token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+                    db.execute('DELETE FROM sessions WHERE expires<?', (now,))
+                    db.execute('INSERT INTO sessions VALUES (?,?,?,?)', (hashlib.sha256(token.encode()).hexdigest(), user['id'], now+28800, csrf))
+                    db.commit()
+                    return self.reply({'role': user['role'], 'csrf': csrf}, headers={'Set-Cookie': f'session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800'})
+                user = self.user(db)
+                if path == '/api/auth/me' and self.command == 'GET':
+                    return self.reply({k: user[k] for k in ('email', 'role', 'teacher_id', 'group_id', 'csrf')})
+                if path == '/api/auth/logout' and self.command == 'POST':
+                    db.execute('DELETE FROM sessions WHERE token_hash=?', (self.token_hash,))
+                    db.commit()
+                    return self.reply({'ok': True}, headers={'Set-Cookie': 'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'})
+                if path == '/api/notifications' and self.command=='GET':
+                    return self.reply(rows(db,'SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 200',(user['id'],)))
+                if path == '/api/notifications/read' and self.command=='POST':
+                    db.execute('UPDATE notifications SET is_read=1 WHERE user_id=?',(user['id'],))
+                    db.commit()
+                    return self.reply({'ok':True})
+                if path == '/api/absences' and self.command=='POST':
+                    result = report_absence(db,self.body(),user)
+                    db.commit()
+                    return self.reply(result,201)
+                if path == '/api/absences' and self.command=='GET':
+                    result = rows(db,'SELECT * FROM absences ORDER BY lesson_date DESC,id DESC')
+                    if user['role']=='teacher':
+                        result = [a for a in result if user['teacher_id'] in (a['original_teacher_id'],a['replacement_teacher_id'])]
+                    elif user['role']=='student':
+                        result = [a for a in result if a['group_id']==user['group_id'] and a['status']!='pending']
+                    if user['role']!='admin':
+                        result = [{k:v for k,v in a.items() if k not in ('reason','created_by')} for a in result]
+                    return self.reply(result)
+                absence_route = re.fullmatch(r'/api/absences/(\d+)/(candidates|resolve|cancel)',path)
+                if absence_route:
+                    absence_id, action = int(absence_route[1]),absence_route[2]
+                    absence = absence_record(db,absence_id)
+                    if user['role']!='admin':
+                        if not (action=='cancel' and user['role']=='teacher' and user['teacher_id']==absence['original_teacher_id'] and absence['status']=='pending'):
+                            raise Problem('Бұл әрекет тек әкімшіге қолжетімді.',403)
+                    if action=='candidates' and self.command=='GET':
+                        return self.reply(replacement_options(db,absence))
+                    if action=='resolve' and self.command=='POST':
+                        result = resolve_absence(db,absence_id,self.body())
+                        db.commit()
+                        return self.reply(result)
+                    if action=='cancel' and self.command=='POST':
+                        if absence['status']=='cancelled' or parse_date(absence['lesson_date'])<today():
+                            raise Problem('Өтініш қайтарылған немесе күні өтіп кеткен.',409)
+                        # Restoring a resolved lesson must not double-book the original teacher.
+                        db.execute("UPDATE absences SET status='cancelled' WHERE id=?",(absence_id,))
+                        lesson = json.loads(absence['snapshot'])
+                        message = dated_conflict(db,lesson,absence['lesson_date'],lesson['id'])
+                        if message:
+                            raise Problem(message,409)
+                        notify_absence(db,absence,absence_summary(db,absence)+' — өтініш қайтарылды, бастапқы сабақ сақталады.',admins_only=absence['status']=='pending')
+                        db.commit()
+                        return self.reply({'ok':True})
+                    raise Problem('HTTP әдісі қолдау таппайды.',405)
+                if self.command != 'GET' and user['role'] != 'admin':
+                    raise Problem('Бұл әрекет тек әкімшіге қолжетімді.', 403)
+                if path == '/api/timetable/generate' and self.command == 'POST':
+                    return self.reply(generate(db, self.body()))
+                if path == '/api/timetable/commit' and self.command == 'POST':
+                    lessons = self.body().get('lessons')
+                    if not isinstance(lessons, list) or not 1 <= len(lessons) <= 350:
+                        raise Problem('Бекітілетін сабақтар тізімі қате.')
+                    saved = [save_record(db, 'lessons', lesson) for lesson in lessons]
+                    db.commit()
+                    return self.reply({'saved': len(saved)}, 201)
+                if path == '/api/analytics' and self.command == 'GET':
+                    lessons = self.visible_lessons(db, user)
+                    teachers = rows(db, 'SELECT id,full_name FROM teachers')
+                    rooms = rows(db, 'SELECT id,name FROM classrooms')
+                    def minutes(lesson):
+                        h1,m1 = map(int, lesson['start_time'].split(':'))
+                        h2,m2 = map(int, lesson['end_time'].split(':'))
+                        return h2*60+m2-h1*60-m1
+                    return self.reply({'lesson_count': len(lessons), 'teacher_count': len(teachers), 'group_count': db.execute('SELECT COUNT(*) FROM groups').fetchone()[0], 'room_count': len(rooms), 'teacher_load': [{**t, 'count': sum(l['teacher_id']==t['id'] for l in lessons), 'minutes': sum(minutes(l) for l in lessons if l['teacher_id']==t['id'])} for t in teachers if user['role']!='teacher' or t['id']==user['teacher_id']], 'room_usage': [{**r, 'count': sum(l['classroom_id']==r['id'] for l in lessons)} for r in rooms], 'activity': rows(db, 'SELECT * FROM activity ORDER BY id DESC LIMIT 8') if user['role']=='admin' else []})
+                parts = path.strip('/').split('/')
+                if len(parts) not in (2, 3) or parts[0] != 'api' or parts[1] not in FIELDS:
+                    raise Problem('Маршрут табылмады.', 404)
+                table = parts[1]
+                record_id = integer(parts[2], 'id') if len(parts)==3 else None
+                if self.command == 'GET':
+                    result = self.visible_lessons(db, user) if table=='lessons' else rows(db, f'SELECT * FROM {table}')
+                    if table == 'teachers' and user['role'] != 'admin':
+                        result = [{k:v for k,v in r.items() if k!='email'} for r in result]
+                    if table == 'availability' and user['role'] != 'admin':
+                        result = [r for r in result if user['role']=='teacher' and r['teacher_id']==user['teacher_id']]
+                    query = parse_qs(parsed.query)
+                    for key in ('teacher_id', 'group_id', 'classroom_id', 'day'):
+                        if table=='lessons' and key in query:
+                            result = [r for r in result if str(r[key])==query[key][0]]
+                    if record_id is not None:
+                        result = next((r for r in result if r['id']==record_id), None)
+                        if result is None:
+                            raise Problem('Жазба табылмады.', 404)
+                    return self.reply(result)
+                if self.command in ('POST', 'PUT'):
+                    if (self.command=='POST' and record_id is not None) or (self.command=='PUT' and record_id is None):
+                        raise Problem('Маршрут әдісі қате.', 405)
+                    result = save_record(db, table, self.body(), record_id)
+                    db.commit()
+                    return self.reply(result, 201 if self.command=='POST' else 200)
+                if self.command == 'DELETE' and record_id is not None:
+                    count = db.execute(f'DELETE FROM {table} WHERE id=?', (record_id,)).rowcount
+                    if not count:
+                        raise Problem('Жазба табылмады.', 404)
+                    if table == 'availability':
+                        verify_availability(db)
+                    db.execute('INSERT INTO activity(message) VALUES (?)', (f'{LABELS[table]} жойылды',))
+                    db.commit()
+                    return self.reply({'ok': True})
+                raise Problem('HTTP әдісі қолдау таппайды.', 405)
+        except Problem as error:
+            self.reply({'error': str(error)}, error.status)
+        except sqlite3.IntegrityError as error:
+            message = 'Бұл жазба сабақта немесе пайдаланушыда қолданылып тұр / байланысқан жазба табылмады.' if 'FOREIGN KEY' in str(error) else 'Мән қайталанады немесе деректер шектеуге сәйкес емес.'
+            self.reply({'error': message}, 409)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            self.reply({'error': 'Сервер қатесі. Қайта көріңіз.'}, 500)
+
+    def visible_lessons(self, db, user):
+        query = parse_qs(urlparse(self.path).query)
+        result = week_lessons(db,query.get('week',[None])[0])
+        if user['role']=='teacher':
+            return [l for l in result if l['teacher_id']==user['teacher_id']]
+        if user['role']=='student':
+            return [l for l in result if l['group_id']==user['group_id']]
+        return result
+
+    do_GET = do_POST = do_PUT = do_DELETE = handle_request
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--port', type=int, default=8000)
+    parser.add_argument('--db', default=str(ROOT / 'data' / 'timetable.db'))
+    parser.add_argument('--demo-data', action='store_true', help='Populate a NEW database with demo rooms and lessons for testing')
+    args = parser.parse_args()
+    initialize(args.db, demo=args.demo_data)
+    server = AppServer(('127.0.0.1', args.port), args.db)
+    print(f'SMART TIMETABLE: http://127.0.0.1:{args.port}', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.server_close()
