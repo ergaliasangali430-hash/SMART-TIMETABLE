@@ -162,7 +162,7 @@ def initialize(path, seed=True, demo=False):
         if not seed or db.execute('SELECT COUNT(*) FROM users').fetchone()[0]:
             return
         names = ['Айгүл Сәрсенова', 'Ерлан Мұратов', 'Дана Әбілова', 'Асқар Омаров', 'Мадина Қасымова', 'Нұрлан Әлиев', 'Салтанат Ермекова', 'Дәурен Жұмабаев', 'Әлия Төлегенова', 'Бауыржан Сейітов', 'Жанар Ахметова', 'Руслан Беков']
-        for i, name in enumerate(names, 1):
+        for i, name in enumerate(names if demo else [], 1):
             db.execute('INSERT INTO teachers VALUES (?,?,?)', (i, name, f'teacher{i}@demo.kz'))
             for day in range(5):
                 db.execute('INSERT INTO availability(teacher_id,day,start_time,end_time) VALUES (?,?,?,?)', (i, day, '08:00', '17:00'))
@@ -172,7 +172,8 @@ def initialize(path, seed=True, demo=False):
             db.execute('INSERT INTO subjects VALUES (?,?)', (i, name))
         pwd = password_hash(os.environ.get('DEMO_PASSWORD', 'Demo2026!'))
         db.execute('INSERT INTO users(email,password_hash,role) VALUES (?,?,?)', ('admin@demo.kz', pwd, 'admin'))
-        db.execute('INSERT INTO users(email,password_hash,role,teacher_id) VALUES (?,?,?,?)', ('teacher@demo.kz', pwd, 'teacher', 1))
+        if demo:
+            db.execute('INSERT INTO users(email,password_hash,role,teacher_id) VALUES (?,?,?,?)', ('teacher@demo.kz', pwd, 'teacher', 1))
         db.execute('INSERT INTO users(email,password_hash,role,group_id) VALUES (?,?,?,?)', ('student@demo.kz', pwd, 'student', 1))
         if not demo:
             db.execute('INSERT INTO activity(message) VALUES (?)', ('Жұмыс кеңістігі дайын. Аудиториялар мен сабақтарды қосыңыз.',))
@@ -211,7 +212,10 @@ def validate(table, body):
             data[key] = value.strip()
     if 'email' in data:
         data['email'] = data['email'].lower()
-        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', data['email']):
+        if table == 'teachers':
+            if not re.fullmatch(r'[a-z0-9][a-z0-9_.@+\-]{2,79}', data['email']):
+                raise Problem('Логин: 3–80 таңба, латын әріптері, сандар, нүкте, @, +, - немесе _.')
+        elif not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', data['email']):
             raise Problem('Электрондық пошта пішімі қате.')
     if 'start_time' in data:
         if any(not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', data[k]) for k in ('start_time', 'end_time')):
@@ -240,6 +244,31 @@ def conflict(db, lesson, exclude=None, extra=()):
             if other[field] == lesson[field]:
                 return f'{label} осы уақытта басқа сабағы бар ({other["start_time"]}–{other["end_time"]}).'
     return None
+
+def save_teacher_account(db, body, record_id=None):
+    """Save a teacher and their login in the caller's single transaction."""
+    if not isinstance(body, dict):
+        raise Problem('JSON нысаны қажет.')
+    password = body.get('password', '')
+    account = db.execute("SELECT id FROM users WHERE teacher_id=? AND role='teacher'", (record_id,)).fetchone() if record_id else None
+    if not account or password:
+        if not isinstance(password, str) or not 8 <= len(password) <= 128 or not password.strip():
+            raise Problem('Құпиясөз ұзындығы 8–128 таңба болуы керек.')
+    data = validate('teachers', body)
+    duplicate = db.execute('SELECT id FROM users WHERE email=?', (data['email'],)).fetchone()
+    if duplicate and (not account or duplicate['id'] != account['id']):
+        raise Problem('Бұл логин қолданылып жатыр.', 409)
+    teacher = save_record(db, 'teachers', data, record_id)
+    if account:
+        db.execute('UPDATE users SET email=? WHERE id=?', (data['email'], account['id']))
+        if password:
+            db.execute('UPDATE users SET password_hash=? WHERE id=?', (password_hash(password), account['id']))
+        # A changed login or password invalidates existing teacher sessions.
+        db.execute('DELETE FROM sessions WHERE user_id=?', (account['id'],))
+    else:
+        db.execute("INSERT INTO users(email,password_hash,role,teacher_id) VALUES (?,?,'teacher',?)", (data['email'], password_hash(password), teacher['id']))
+    return teacher
+
 
 def save_record(db, table, body, record_id=None):
     data = validate(table, body)
@@ -507,10 +536,14 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command in ('POST', 'PUT'):
                     if (self.command=='POST' and record_id is not None) or (self.command=='PUT' and record_id is None):
                         raise Problem('Маршрут әдісі қате.', 405)
-                    result = save_record(db, table, self.body(), record_id)
+                    result = save_teacher_account(db, self.body(), record_id) if table == 'teachers' else save_record(db, table, self.body(), record_id)
                     db.commit()
                     return self.reply(result, 201 if self.command=='POST' else 200)
                 if self.command == 'DELETE' and record_id is not None:
+                    if table == 'teachers':
+                        db.execute('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE teacher_id=?)', (record_id,))
+                        db.execute('DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE teacher_id=?)', (record_id,))
+                        db.execute('DELETE FROM users WHERE teacher_id=?', (record_id,))
                     count = db.execute(f'DELETE FROM {table} WHERE id=?', (record_id,)).rowcount
                     if not count:
                         raise Problem('Жазба табылмады.', 404)

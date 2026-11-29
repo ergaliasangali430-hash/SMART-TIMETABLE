@@ -134,9 +134,24 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.call('/lessons')[0],401)
         self.assertEqual(self.call('/auth/login','POST',{'email':'admin@demo.kz','password':'wrong'})[0],401)
 
+    def test_created_teacher_can_login_and_cannot_create_accounts(self):
+        self.login()
+        self.assertEqual(self.call('/teachers','POST',{'full_name':'Missing password','email':'missing.password'})[0],400)
+        code, teacher = self.call('/teachers','POST',{'full_name':'Login test','email':'login.test','password':'NewTeacher123!'})
+        self.assertEqual(code,201)
+        self.assertNotIn('password_hash',teacher)
+        self.assertEqual(self.call('/teachers','POST',{'full_name':'Duplicate','email':'LOGIN.TEST','password':'NewTeacher123!'})[0],409)
+        self.call('/auth/logout','POST',{})
+        code, session = self.call('/auth/login','POST',{'email':'LOGIN.TEST','password':'NewTeacher123!'})
+        self.assertEqual(code,200)
+        self.csrf=session['csrf']
+        self.assertEqual(self.call('/auth/me')[1]['teacher_id'],teacher['id'])
+        self.assertEqual(self.call('/lessons')[1],[])
+        self.assertEqual(self.call('/teachers','POST',{'full_name':'Forbidden','email':'forbidden','password':'NewTeacher123!'})[0],403)
+
     def test_admin_crud_for_all_reference_tables(self):
         self.login()
-        for table, record, changed in [('teachers',{'full_name':'Test teacher','email':'test@example.kz'},{'full_name':'Updated teacher','email':'test@example.kz'}),('groups',{'name':'TEST-1','course':1},{'name':'TEST-2','course':2}),('subjects',{'name':'Test subject'},{'name':'Updated subject'}),('classrooms',{'name':'Test room','capacity':20},{'name':'Updated room','capacity':30})]:
+        for table, record, changed in [('teachers',{'full_name':'Test teacher','email':'test@example.kz','password':'TestPass2026!'},{'full_name':'Updated teacher','email':'test@example.kz'}),('groups',{'name':'TEST-1','course':1},{'name':'TEST-2','course':2}),('subjects',{'name':'Test subject'},{'name':'Updated subject'}),('classrooms',{'name':'Test room','capacity':20},{'name':'Updated room','capacity':30})]:
             code, row = self.call('/'+table,'POST',record)
             self.assertEqual(code,201)
             rid = str(row['id'])
@@ -169,7 +184,7 @@ class ApiTests(unittest.TestCase):
 
     def test_lesson_crud_and_availability_crud(self):
         self.login()
-        teacher=self.call('/teachers','POST',{'full_name':'Availability test','email':'availability@example.kz'})[1]
+        teacher=self.call('/teachers','POST',{'full_name':'Availability test','email':'availability@example.kz','password':'TestPass2026!'})[1]
         body={'teacher_id':teacher['id'],'day':0,'start_time':'15:00','end_time':'17:00'}
         code,available=self.call('/availability','POST',body)
         self.assertEqual(code,201)

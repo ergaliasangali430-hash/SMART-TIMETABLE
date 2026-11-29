@@ -14,7 +14,8 @@ class EmptyWorkspaceTests(unittest.TestCase):
             with connect(path) as db:
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM lessons').fetchone()[0], 0)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM classrooms').fetchone()[0], 0)
-                self.assertEqual(db.execute('SELECT COUNT(*) FROM users').fetchone()[0], 3)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM users').fetchone()[0], 2)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM teachers').fetchone()[0], 0)
                 db.execute("INSERT INTO classrooms(name,capacity) VALUES ('101',25)")
             initialize(path)
             with connect(path) as db:
