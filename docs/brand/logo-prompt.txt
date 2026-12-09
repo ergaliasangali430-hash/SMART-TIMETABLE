@@ -1,0 +1,5 @@
+SMART TIMETABLE logo
+Created with the built-in image_gen tool on 2026-12-09.
+
+Prompt:
+Create a polished logo for SMART TIMETABLE, an educational timetable application. A minimal flat geometric calendar mark with a subtle clock hand integrated into its grid, dark forest green and mint palette matching an academic scheduling app. Crisp professional brand identity, balanced negative space, no gradients or mockup effects. Horizontal lockup: symbol on left, exact text SMART TIMETABLE on right in strong modern sans serif, two stacked lines. White background, generous margins. Deliver just one logo, no presentation board or variants.
