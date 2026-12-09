@@ -19,6 +19,13 @@ ROOT = Path(__file__).resolve().parent
 FIELDS = {'teachers': ('full_name', 'email'), 'groups': ('name', 'course'), 'subjects': ('name',), 'classrooms': ('name', 'capacity'), 'availability': ('teacher_id', 'day', 'start_time', 'end_time'), 'lessons': ('teacher_id', 'group_id', 'subject_id', 'classroom_id', 'day', 'start_time', 'end_time')}
 LABELS = {'teachers': 'Мұғалім', 'groups': 'Топ', 'subjects': 'Пән', 'classrooms': 'Аудитория', 'lessons': 'Сабақ', 'availability': 'Қолжетімді уақыт'}
 SLOTS = [('08:30', '09:15'), ('09:25', '10:10'), ('10:20', '11:05'), ('11:20', '12:05'), ('12:15', '13:00'), ('14:00', '14:45'), ('14:55', '15:40')]
+GENERATOR_SLOTS = [('08:30', '10:00'), ('10:05', '11:35'), ('11:50', '12:50'), ('13:30', '15:00'), ('15:05', '16:35'), ('16:50', '18:00')]
+GENERATOR_SHIFT_SLOTS = {
+    0: GENERATOR_SLOTS,
+    1: [('08:30', '10:00'), ('10:05', '11:35'), ('11:50', '13:00')],
+    2: GENERATOR_SLOTS[3:],
+}
+DAILY_PAIR_LIMIT = 6
 
 def today():
     return datetime.now(timezone(timedelta(hours=5))).date()
@@ -272,6 +279,14 @@ def save_teacher_account(db, body, record_id=None):
 
 def save_record(db, table, body, record_id=None):
     data = validate(table, body)
+    assigned = None
+    if table == 'subjects' and 'teacher_ids' in body:
+        if not isinstance(body['teacher_ids'], list) or len(body['teacher_ids']) > 1000:
+            raise Problem('Мұғалімдер тізімі қате.')
+        assigned = sorted({integer(value, 'Мұғалім') for value in body['teacher_ids']})
+        for teacher_id in assigned:
+            if not db.execute('SELECT id FROM teachers WHERE id=?', (teacher_id,)).fetchone():
+                raise Problem('Таңдалған мұғалім табылмады.', 404)
     if record_id is not None and not db.execute(f'SELECT id FROM {table} WHERE id=?', (record_id,)).fetchone():
         raise Problem('Жазба табылмады.', 404)
     if table == 'lessons':
@@ -298,6 +313,9 @@ def save_record(db, table, body, record_id=None):
         db.execute(f'UPDATE {table} SET {",".join(k+"=?" for k in data)} WHERE id=?', (*data.values(), record_id))
     if table == 'availability':
         verify_availability(db)
+    if assigned is not None:
+        db.execute('DELETE FROM teacher_subjects WHERE subject_id=?', (record_id,))
+        db.executemany('INSERT INTO teacher_subjects(subject_id,teacher_id) VALUES (?,?)', [(record_id, tid) for tid in assigned])
     db.execute('INSERT INTO activity(message) VALUES (?)', (f'{LABELS[table]} сақталды',))
     return dict(db.execute(f'SELECT * FROM {table} WHERE id=?', (record_id,)).fetchone())
 
@@ -318,31 +336,48 @@ def generate(db, body):
     for request in requests:
         if not isinstance(request, dict):
             raise Problem('Оқу жүктемесі қате.')
-        base = {k: integer(request.get(k), k) for k in ('teacher_id', 'group_id', 'subject_id')}
+        base = {k: integer(request.get(k), k) for k in ('group_id', 'subject_id')}
+        # Older API clients may specify a teacher; the UI uses subject assignments.
+        auto_assign = not request.get('teacher_id')
+        teacher_ids = [r['teacher_id'] for r in rows(db, 'SELECT teacher_id FROM teacher_subjects WHERE subject_id=? ORDER BY teacher_id', (base['subject_id'],))] if auto_assign else [integer(request['teacher_id'], 'teacher_id')]
+        if not teacher_ids:
+            subject = db.execute('SELECT name FROM subjects WHERE id=?', (base['subject_id'],)).fetchone()
+            if not subject:
+                raise Problem('Пән табылмады.', 404)
+            raise Problem(f'«{subject["name"]}» пәніне мұғалім бекітілмеген. «Пәндер» бөлімінде мұғалімді таңдаңыз.')
         room_id = integer(request['classroom_id'], 'classroom_id') if request.get('classroom_id') else None
-        count = integer(request.get('count'), 'Сабақ саны', 1, 35)
+        count = integer(request.get('count'), 'Пара саны', 1, 30)
+        shift = integer(request.get('shift', 0), 'Ауысым', 0, 2)
         rooms = [room_id] if room_id else [r['id'] for r in rows(db, 'SELECT id FROM classrooms')]
         if not rooms:
             raise Problem('Кемінде бір аудитория қосыңыз.')
-        verify_refs(db, {**base, 'classroom_id': rooms[0]})
-        availability_count = db.execute('SELECT COUNT(*) FROM availability WHERE teacher_id=?', (base['teacher_id'],)).fetchone()[0]
-        pending.extend([(availability_count, base, rooms)] * count)
+        for teacher_id in teacher_ids:
+            verify_refs(db, {**base, 'teacher_id': teacher_id, 'classroom_id': rooms[0]})
+        availability_count = sum(db.execute('SELECT COUNT(*) FROM availability WHERE teacher_id=?', (tid,)).fetchone()[0] for tid in teacher_ids)
+        pending.extend([(availability_count, base, rooms, shift, teacher_ids, auto_assign)] * count)
     if len(pending) > 350:
         raise Problem('Бір генерацияда ең көбі 350 сабақ жоспарланады.')
     pending.sort(key=lambda x: x[0])
     proposed, unplaced = [], []
-    for _, base, rooms in pending:
+    for _, base, rooms, shift, teacher_ids, auto_assign in pending:
         found = None
         reason = 'Бос уақыт табылмады.'
-        # Spread the group load across weekdays, then use early slots first.
-        days = sorted(range(5), key=lambda d: db.execute('SELECT COUNT(*) FROM lessons WHERE group_id=? AND day=?', (base['group_id'], d)).fetchone()[0] + sum(p['day'] == d and p['group_id'] == base['group_id'] for p in proposed))
-        for day in days:
-            for start, end in SLOTS:
-                for room in rooms:
-                    candidate = {**base, 'classroom_id': room, 'day': day, 'start_time': start, 'end_time': end}
-                    reason = conflict(db, candidate, extra=proposed)
-                    if not reason:
-                        found = candidate
+        # Fill each weekday up to six pairs, including the group's existing lessons.
+        for day in range(5):
+            day_count = db.execute('SELECT COUNT(*) FROM lessons WHERE group_id=? AND day=?', (base['group_id'], day)).fetchone()[0] + sum(p['day'] == day and p['group_id'] == base['group_id'] for p in proposed)
+            if day_count >= DAILY_PAIR_LIMIT:
+                reason = 'Топтың күндік 6 пара шегінде бос орын жоқ.'
+                continue
+            for start, end in GENERATOR_SHIFT_SLOTS[shift]:
+                ordered_teachers = sorted(teacher_ids, key=lambda tid: (db.execute('SELECT COUNT(*) FROM lessons WHERE teacher_id=?', (tid,)).fetchone()[0] + sum(p['teacher_id']==tid for p in proposed), tid))
+                for teacher_id in ordered_teachers:
+                    for room in rooms:
+                        candidate = {**base, 'teacher_id': teacher_id, 'classroom_id': room, 'day': day, 'start_time': start, 'end_time': end}
+                        reason = conflict(db, candidate, extra=proposed)
+                        if not reason:
+                            found = {**candidate, 'auto_assigned': True} if auto_assign else candidate
+                            break
+                    if found:
                         break
                 if found:
                     break
@@ -501,6 +536,9 @@ class Handler(BaseHTTPRequestHandler):
                     lessons = self.body().get('lessons')
                     if not isinstance(lessons, list) or not 1 <= len(lessons) <= 350:
                         raise Problem('Бекітілетін сабақтар тізімі қате.')
+                    for lesson in lessons:
+                        if isinstance(lesson, dict) and lesson.get('auto_assigned') and not db.execute('SELECT 1 FROM teacher_subjects WHERE teacher_id=? AND subject_id=?', (lesson.get('teacher_id'),lesson.get('subject_id'))).fetchone():
+                            raise Problem('Пәнге бекітілген мұғалім өзгерген. Кестені қайта генерациялаңыз.', 409)
                     saved = [save_record(db, 'lessons', lesson) for lesson in lessons]
                     db.commit()
                     return self.reply({'saved': len(saved)}, 201)
@@ -520,6 +558,9 @@ class Handler(BaseHTTPRequestHandler):
                 record_id = integer(parts[2], 'id') if len(parts)==3 else None
                 if self.command == 'GET':
                     result = self.visible_lessons(db, user) if table=='lessons' else rows(db, f'SELECT * FROM {table}')
+                    if table == 'subjects':
+                        for subject in result:
+                            subject['teacher_ids'] = [r['teacher_id'] for r in rows(db, 'SELECT teacher_id FROM teacher_subjects WHERE subject_id=? ORDER BY teacher_id', (subject['id'],))]
                     if table == 'teachers' and user['role'] != 'admin':
                         result = [{k:v for k,v in r.items() if k!='email'} for r in result]
                     if table == 'availability' and user['role'] != 'admin':
@@ -540,6 +581,12 @@ class Handler(BaseHTTPRequestHandler):
                     db.commit()
                     return self.reply(result, 201 if self.command=='POST' else 200)
                 if self.command == 'DELETE' and record_id is not None:
+                    if table == 'groups':
+                        if db.execute('SELECT id FROM lessons WHERE group_id=?', (record_id,)).fetchone() or db.execute('SELECT id FROM absences WHERE group_id=?', (record_id,)).fetchone():
+                            raise Problem('Топқа сабақтар немесе ауыстырулар байланыстырылған. Алдымен оларды басқа топқа ауыстырыңыз немесе жойыңыз.', 409)
+                        # Keep student accounts, but detach their deleted group and end old sessions.
+                        db.execute('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE group_id=?)', (record_id,))
+                        db.execute('UPDATE users SET group_id=NULL WHERE group_id=?', (record_id,))
                     if table == 'teachers':
                         db.execute('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE teacher_id=?)', (record_id,))
                         db.execute('DELETE FROM notifications WHERE user_id IN (SELECT id FROM users WHERE teacher_id=?)', (record_id,))
