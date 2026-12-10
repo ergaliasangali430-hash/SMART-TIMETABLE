@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,7 +67,7 @@ def dated_conflict(db, lesson, lesson_date, exclude=None):
         if other['id']==exclude or other['lesson_date']!=lesson_date or other['start_time']>=lesson['end_time'] or other['end_time']<=lesson['start_time']:
             continue
         for field, label in [('teacher_id','Мұғалім'),('group_id','Топ'),('classroom_id','Аудитория')]:
-            if lesson[field]==other[field]:
+            if (same_audience(lesson, other) if field=='group_id' else lesson[field]==other[field]):
                 return f'{label} бұл уақытта бос емес.'
     return None
 
@@ -77,8 +78,10 @@ def absence_record(db, absence_id):
     return dict(record)
 
 def notify_absence(db, absence, message, admins_only=False):
-    recipients = rows(db, 'SELECT id FROM users WHERE role=\'admin\'' if admins_only else "SELECT id FROM users WHERE role='admin' OR teacher_id IN (?,?) OR group_id=?", () if admins_only else (absence['original_teacher_id'], absence.get('replacement_teacher_id'), absence['group_id']))
+    recipients = rows(db, 'SELECT * FROM users WHERE role=\'admin\'' if admins_only else "SELECT * FROM users WHERE role='admin' OR teacher_id IN (?,?) OR group_id=?", () if admins_only else (absence['original_teacher_id'], absence.get('replacement_teacher_id'), absence['group_id']))
     for recipient in recipients:
+        if recipient['role']=='student' and not student_can_see(db, recipient, json.loads(absence['snapshot'])):
+            continue
         db.execute('INSERT INTO notifications(user_id,absence_id,message) VALUES (?,?,?)', (recipient['id'], absence['id'], message))
 
 def absence_summary(db, absence):
@@ -166,6 +169,8 @@ def initialize(path, seed=True, demo=False):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with connect(path) as db:
         db.executescript((ROOT / 'schema.sql').read_text(encoding='utf-8'))
+        if 'subgroup' not in {r['name'] for r in db.execute('PRAGMA table_info(lessons)')}:
+            db.execute('ALTER TABLE lessons ADD COLUMN subgroup INTEGER NOT NULL DEFAULT 0 CHECK(subgroup BETWEEN 0 AND 2)')
         if not seed or db.execute('SELECT COUNT(*) FROM users').fetchone()[0]:
             return
         names = ['Айгүл Сәрсенова', 'Ерлан Мұратов', 'Дана Әбілова', 'Асқар Омаров', 'Мадина Қасымова', 'Нұрлан Әлиев', 'Салтанат Ермекова', 'Дәурен Жұмабаев', 'Әлия Төлегенова', 'Бауыржан Сейітов', 'Жанар Ахметова', 'Руслан Беков']
@@ -196,6 +201,60 @@ def initialize(path, seed=True, demo=False):
 
 def rows(db, sql, args=()):
     return [dict(r) for r in db.execute(sql, args)]
+
+
+KAZAKH_ALPHABET = 'аәбвгғдеёжзийкқлмнңоөпрстуұүфхһцчшщъыіьэюя'
+
+def student_sort_key(student):
+    name = unicodedata.normalize('NFC', student['full_name']).casefold()
+    ranks = {letter: i for i, letter in enumerate(KAZAKH_ALPHABET)}
+    return (tuple((0, ranks[c]) if c in ranks else (1, ord(c)) for c in name), student['id'])
+
+def student_list(db):
+    return sorted(rows(db, "SELECT s.id,s.full_name,s.subgroup,u.email,u.group_id FROM students s JOIN users u ON u.id=s.id WHERE u.role='student'"), key=student_sort_key)
+
+def rebalance_students(db, group_id):
+    if group_id is None:
+        return
+    students = [s for s in student_list(db) if s['group_id'] == group_id]
+    midpoint = (len(students) + 1) // 2
+    for index, student in enumerate(students):
+        db.execute('UPDATE students SET subgroup=? WHERE id=?', (1 if index < midpoint else 2, student['id']))
+
+def save_student_account(db, body, record_id=None):
+    data = validate('teachers', body)  # Same name/login rules as teacher accounts.
+    group_id = integer(body.get('group_id'), 'Топ')
+    if not db.execute('SELECT id FROM groups WHERE id=?', (group_id,)).fetchone():
+        raise Problem('Топ табылмады.', 404)
+    previous = next((s for s in student_list(db) if s['id']==record_id), None)
+    if record_id is not None and previous is None:
+        raise Problem('Студент табылмады.', 404)
+    password = body.get('password', '')
+    if not isinstance(password, str) or ((record_id is None or password) and (not 8 <= len(password) <= 128 or not password.strip())):
+        raise Problem('Құпиясөз ұзындығы 8–128 таңба болуы керек.')
+    if db.execute('SELECT id FROM users WHERE email=? AND id!=?', (data['email'], record_id or 0)).fetchone():
+        raise Problem('Бұл логин қолданылып жатыр.', 409)
+    if previous:
+        db.execute('UPDATE users SET email=?,group_id=? WHERE id=?', (data['email'],group_id,record_id))
+        if password:
+            db.execute('UPDATE users SET password_hash=? WHERE id=?', (password_hash(password),record_id))
+        db.execute('DELETE FROM sessions WHERE user_id=?', (record_id,))
+        db.execute('UPDATE students SET full_name=? WHERE id=?', (data['full_name'],record_id))
+        if previous['group_id'] != group_id:
+            db.execute('DELETE FROM notifications WHERE user_id=?', (record_id,))
+            rebalance_students(db, previous['group_id'])
+    else:
+        record_id = db.execute("INSERT INTO users(email,password_hash,role,group_id) VALUES (?,?,'student',?)", (data['email'],password_hash(password),group_id)).lastrowid
+        db.execute('INSERT INTO students(id,full_name) VALUES (?,?)', (record_id,data['full_name']))
+    rebalance_students(db, group_id)
+    return next(s for s in student_list(db) if s['id']==record_id)
+
+def same_audience(first, second):
+    return first['group_id']==second['group_id'] and (not first.get('subgroup',0) or not second.get('subgroup',0) or first['subgroup']==second['subgroup'])
+
+def student_can_see(db, user, lesson):
+    profile = db.execute('SELECT subgroup FROM students WHERE id=?', (user['id'],)).fetchone()
+    return lesson['group_id']==user['group_id'] and (not lesson.get('subgroup',0) or (profile and profile['subgroup']==lesson['subgroup']))
 
 def integer(value, label, low=1, high=1000000):
     if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).isdigit():
@@ -229,6 +288,8 @@ def validate(table, body):
             raise Problem('Уақытты СС:ММ пішімінде енгізіңіз.')
         if data['start_time'] >= data['end_time']:
             raise Problem('Аяқталу уақыты басталуынан кейін болуы керек.')
+    if table == 'lessons':
+        data['subgroup'] = integer(body.get('subgroup', 0), 'Топша', 0, 2)
     return data
 
 def verify_refs(db, lesson):
@@ -248,7 +309,7 @@ def conflict(db, lesson, exclude=None, extra=()):
         if other['day'] != lesson['day'] or other['start_time'] >= lesson['end_time'] or other['end_time'] <= lesson['start_time']:
             continue
         for field, label in [('teacher_id', 'Мұғалімнің'), ('group_id', 'Топтың'), ('classroom_id', 'Аудиторияның')]:
-            if other[field] == lesson[field]:
+            if (same_audience(other, lesson) if field == 'group_id' else other[field] == lesson[field]):
                 return f'{label} осы уақытта басқа сабағы бар ({other["start_time"]}–{other["end_time"]}).'
     return None
 
@@ -337,6 +398,7 @@ def generate(db, body):
         if not isinstance(request, dict):
             raise Problem('Оқу жүктемесі қате.')
         base = {k: integer(request.get(k), k) for k in ('group_id', 'subject_id')}
+        base['subgroup'] = integer(request.get('subgroup',0), 'Топша', 0, 2)
         # Older API clients may specify a teacher; the UI uses subject assignments.
         auto_assign = not request.get('teacher_id')
         teacher_ids = [r['teacher_id'] for r in rows(db, 'SELECT teacher_id FROM teacher_subjects WHERE subject_id=? ORDER BY teacher_id', (base['subject_id'],))] if auto_assign else [integer(request['teacher_id'], 'teacher_id')]
@@ -364,7 +426,8 @@ def generate(db, body):
         reason = 'Бос уақыт табылмады.'
         # Fill each weekday up to six pairs, including the group's existing lessons.
         for day in range(5):
-            day_count = db.execute('SELECT COUNT(*) FROM lessons WHERE group_id=? AND day=?', (base['group_id'], day)).fetchone()[0] + sum(p['day'] == day and p['group_id'] == base['group_id'] for p in proposed)
+            daily = rows(db, 'SELECT * FROM lessons WHERE group_id=? AND day=?', (base['group_id'], day)) + [p for p in proposed if p['day']==day and p['group_id']==base['group_id']]
+            day_count = max(sum(same_audience(p, {**base,'subgroup':subgroup}) for p in daily) for subgroup in ([base['subgroup']] if base['subgroup'] else [1,2]))
             if day_count >= DAILY_PAIR_LIMIT:
                 reason = 'Топтың күндік 6 пара шегінде бос орын жоқ.'
                 continue
@@ -478,13 +541,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({'role': user['role'], 'csrf': csrf}, headers={'Set-Cookie': f'session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800'})
                 user = self.user(db)
                 if path == '/api/auth/me' and self.command == 'GET':
-                    return self.reply({k: user[k] for k in ('email', 'role', 'teacher_id', 'group_id', 'csrf')})
+                    profile = db.execute('SELECT full_name,subgroup FROM students WHERE id=?', (user['id'],)).fetchone()
+                    return self.reply({**{k: user[k] for k in ('email', 'role', 'teacher_id', 'group_id', 'csrf')}, **(dict(profile) if profile else {})})
                 if path == '/api/auth/logout' and self.command == 'POST':
                     db.execute('DELETE FROM sessions WHERE token_hash=?', (self.token_hash,))
                     db.commit()
                     return self.reply({'ok': True}, headers={'Set-Cookie': 'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'})
                 if path == '/api/notifications' and self.command=='GET':
-                    return self.reply(rows(db,'SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 200',(user['id'],)))
+                    result = rows(db,'SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 200',(user['id'],))
+                    if user['role']=='student':
+                        result = [n for n in result if student_can_see(db,user,json.loads(absence_record(db,n['absence_id'])['snapshot']))]
+                    return self.reply(result)
                 if path == '/api/notifications/read' and self.command=='POST':
                     db.execute('UPDATE notifications SET is_read=1 WHERE user_id=?',(user['id'],))
                     db.commit()
@@ -498,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                     if user['role']=='teacher':
                         result = [a for a in result if user['teacher_id'] in (a['original_teacher_id'],a['replacement_teacher_id'])]
                     elif user['role']=='student':
-                        result = [a for a in result if a['group_id']==user['group_id'] and a['status']!='pending']
+                        result = [a for a in result if student_can_see(db,user,json.loads(a['snapshot'])) and a['status']!='pending']
                     if user['role']!='admin':
                         result = [{k:v for k,v in a.items() if k not in ('reason','created_by')} for a in result]
                     return self.reply(result)
@@ -530,6 +597,28 @@ class Handler(BaseHTTPRequestHandler):
                     raise Problem('HTTP әдісі қолдау таппайды.',405)
                 if self.command != 'GET' and user['role'] != 'admin':
                     raise Problem('Бұл әрекет тек әкімшіге қолжетімді.', 403)
+                student_route = re.fullmatch(r'/api/students(?:/(\d+))?', path)
+                if student_route:
+                    if user['role'] != 'admin':
+                        raise Problem('Бұл әрекет тек әкімшіге қолжетімді.', 403)
+                    record_id = int(student_route[1]) if student_route[1] else None
+                    if self.command == 'GET':
+                        return self.reply(student_list(db))
+                    if (self.command == 'POST' and record_id is None) or (self.command == 'PUT' and record_id is not None):
+                        result = save_student_account(db, self.body(), record_id)
+                        db.commit()
+                        return self.reply(result, 201 if self.command=='POST' else 200)
+                    if self.command == 'DELETE' and record_id is not None:
+                        student = next((s for s in student_list(db) if s['id']==record_id), None)
+                        if not student:
+                            raise Problem('Студент табылмады.',404)
+                        db.execute('DELETE FROM sessions WHERE user_id=?',(record_id,))
+                        db.execute('DELETE FROM notifications WHERE user_id=?',(record_id,))
+                        db.execute('DELETE FROM users WHERE id=?',(record_id,))
+                        rebalance_students(db,student['group_id'])
+                        db.commit()
+                        return self.reply({'ok':True})
+                    raise Problem('HTTP әдісі қолдау таппайды.',405)
                 if path == '/api/timetable/generate' and self.command == 'POST':
                     return self.reply(generate(db, self.body()))
                 if path == '/api/timetable/commit' and self.command == 'POST':
@@ -586,6 +675,7 @@ class Handler(BaseHTTPRequestHandler):
                             raise Problem('Топқа сабақтар немесе ауыстырулар байланыстырылған. Алдымен оларды басқа топқа ауыстырыңыз немесе жойыңыз.', 409)
                         # Keep student accounts, but detach their deleted group and end old sessions.
                         db.execute('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE group_id=?)', (record_id,))
+                        db.execute('UPDATE students SET subgroup=0 WHERE id IN (SELECT id FROM users WHERE group_id=?)', (record_id,))
                         db.execute('UPDATE users SET group_id=NULL WHERE group_id=?', (record_id,))
                     if table == 'teachers':
                         db.execute('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE teacher_id=?)', (record_id,))
@@ -616,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
         if user['role']=='teacher':
             return [l for l in result if l['teacher_id']==user['teacher_id']]
         if user['role']=='student':
-            return [l for l in result if l['group_id']==user['group_id']]
+            return [l for l in result if student_can_see(db,user,l)]
         return result
 
     do_GET = do_POST = do_PUT = do_DELETE = handle_request
